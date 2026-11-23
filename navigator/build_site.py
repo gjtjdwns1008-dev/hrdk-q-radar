@@ -650,6 +650,113 @@ def build():
     for k,v in repl.items(): out = out.replace(k,v)
     return out, len(mdata), len(rcerts), r_total
 
+# ─────────────────────────────────────────────────────────────
+# ★2026-11-23 data.json 내보내기 — 외부 재사용(응시추이 보고서 스킬 등)용 기계판독 사본
+#   · 공개 범위·수위는 화면과 동일: 연관도 해당없음·일반·빈칸 행 제외, 검토사유 내부 문구 순화
+#   · pref_export.json(Q-PAGE 규격 v1.4 계약물)과 별개 파일 — 그쪽 규격·내용은 건드리지 않음
+#   · 추가 시트 읽기 0회(load_ledger 캐시 재사용) · 실패해도 사이트 배포에는 영향 없음(main 참조)
+#   · 게시 위치: https://gjtjdwns1008-dev.github.io/hrdk-q-radar/data.json (일 4회 빌드마다 갱신)
+# ─────────────────────────────────────────────────────────────
+_REASON_INTERNAL = re.compile(r"미확보|다운로드|추출 실패|자동검증|파일 전용")
+
+def _iso_date(v):
+    d = digits(v)
+    return f"{d[:4]}-{d[4:6]}-{d[6:]}" if len(d) == 8 else str(v or "").strip()
+
+def export_data_json(out_dir):
+    rows = load_ledger()
+    name2code, _src = load_cert_codes()
+    skip = {"해당없음", "일반", ""}
+    laws, by_code, unmatched = [], {}, {}
+    n_pref = 0
+    for r in rows:
+        rel = str(r.get("연관도") or "").strip()
+        if rel in skip:
+            continue
+        raw_certs = r.get(RCOL["certs"])
+        certs = split_certs(raw_certs)
+        codes = [name2code.get(re.sub(r"[\s·]", "", c), "") for c in certs] if name2code else [""] * len(certs)
+        rsn = str(r.get(RCOL["reason"]) or "").strip()
+        if rsn and _REASON_INTERNAL.search(rsn):
+            rsn = "세부 자격 기준(별표) 자료를 보완·검토 중입니다."   # 공개 화면과 동일 순화
+        pref = "O" if str(r.get(RCOL["flag"]) or "").strip().upper() == "O" else ""
+        d = {
+            "id": str(r.get("MST_ID") or "").strip(),
+            "law": str(r.get(RCOL["law"]) or "").strip(),
+            "ministry": str(r.get("소관부처") or "").strip(),
+            "eff": _iso_date(r.get(RCOL["eff"])),
+            "kind": str(r.get("개정유형") or "").strip(),
+            "rel": rel,
+            "pref": pref,
+            "pclass": str(r.get(RCOL["pref"]) or "").strip(),
+            "certs": certs,
+            "codes": codes,
+            "scope_all": bool(is_scope_all(raw_certs)),
+            "t1": tok(r.get(RCOL["t1type"])), "t1r": tok(r.get(RCOL["t1risk"])), "t2": tok(r.get(RCOL["t2"])),
+            "sjb": str(r.get(RCOL["sjb"]) or "").strip() not in ("", "비대상", "해당없음"),
+            "article": str(r.get(RCOL["article"]) or "").strip(),
+            "summary": str(r.get(RCOL["summary"]) or "").strip(),
+            "detail": str(r.get(RCOL["detail"]) or "").strip(),
+            "review": "O" if str(r.get(RCOL["review"]) or "").strip().upper() == "O" else "",
+            "reason": rsn,
+            "links": parse_links(r.get(RCOL["links"])),
+        }
+        i = len(laws); laws.append(d)
+        if pref:
+            n_pref += 1
+        for c, cd in zip(certs, codes):
+            if cd:
+                by_code.setdefault(cd, {"name": c, "rows": []})["rows"].append(i)
+            else:
+                unmatched.setdefault(c, []).append(i)
+    # ★종목코드 × 법령 묶음 — 응시추이 분석용: 같은 법령의 제·개정 행들을 묶어
+    #   '대장 내 최초/최신 시행일'(first_eff/last_eff)을 준다.
+    #   주의: first_eff 는 '우리 대장(2022 직능연 기준선 + 2026-06~ 일일 감시) 안에서의 최초'이지
+    #   조항의 역사적 탄생일이 아니다 — 탄생일은 법제처 연혁 백필(별도 과제) 전까지 제공하지 않음.
+    for v in by_code.values():
+        g = {}
+        for i in v["rows"]:
+            lw = laws[i]["law"]
+            e = g.setdefault(lw, {"law": lw, "first_eff": "", "last_eff": "", "rows": []})
+            e["rows"].append(i)
+            d8 = re.sub(r"\D", "", laws[i]["eff"])[:8]
+            if len(d8) == 8:
+                iso = f"{d8[:4]}-{d8[4:6]}-{d8[6:]}"
+                if not e["first_eff"] or iso < e["first_eff"]:
+                    e["first_eff"] = iso
+                if not e["last_eff"] or iso > e["last_eff"]:
+                    e["last_eff"] = iso
+        v["laws"] = sorted(g.values(), key=lambda x: (x["first_eff"] or "9999", x["law"]))
+    # 분석 프롬프트 버전: pipeline/brain.py 에서 문자열만 읽는다(모듈 import 아님 — 의존성 無)
+    pv = ""
+    try:
+        bp = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "pipeline", "brain.py")
+        m = re.search(r'PROMPT_VERSION\s*=\s*"([^"]+)"', open(bp, encoding="utf-8").read())
+        pv = m.group(1) if m else ""
+    except Exception:
+        pass
+    from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+    payload = {
+        "meta": {
+            "schema": 1,
+            "source": "HRDK Q-RADAR (국가기술자격 법령 모니터링)",
+            "generated": _dt.now(_tz(_td(hours=9))).strftime("%Y-%m-%d %H:%M:%S KST"),
+            "prompt_version": pv,
+            "code_year": DEEPLINK_YEAR,
+            "laws": len(laws), "pref_rows": n_pref,
+            "codes": len(by_code), "unmatched_certs": len(unmatched),
+            "note": "공개 화면과 같은 범위·수위의 기계판독 사본. 종목코드별 우대 '집계'는 pref_export.json(규격 v1.4) 참조.",
+        },
+        "laws": laws,
+        "by_code": by_code,
+        "unmatched": unmatched,
+    }
+    p = os.path.join(out_dir, "data.json")
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+    print(f"✅ data.json: 법령 {len(laws)}행 · 우대 {n_pref} · 종목코드 {len(by_code)} · 미매칭 종목명 {len(unmatched)} ({os.path.getsize(p)//1024:,}KB)")
+
+
 def main():
     out, nm, nr, total = build()
     os.makedirs(OUT_DIR, exist_ok=True)
@@ -659,6 +766,10 @@ def main():
     _st = globals().get("_DEEPLINK_STATE")
     if _st:
         check_code_sync(_st[0], OUT_DIR, _st[1])
+    try:                                           # ★2026-11-23 data.json — 실패해도 배포는 계속
+        export_data_json(OUT_DIR)
+    except Exception as e:
+        print(f"  ⚠ data.json 내보내기 실패(사이트 배포는 계속): {e}")
 
 
 PAGE = r"""<!DOCTYPE html>
