@@ -56,6 +56,22 @@ def _get_or_create_ws(spreadsheet, name, headers):
         return ws
 
 
+def _write_rows_at_end(ws, rows):
+    """새 행을 '값이 있는 마지막 행' 바로 아래에 행 번호를 직접 지정해 기록한다.
+    ★2026-11-29: append_row(s) 대체. 구글의 '표 끝에 덧붙이기'(values.append)는 탭에 필터가 켜져 있으면
+      필터에 보이는 마지막 행을 표의 끝으로 보고 그 아래(숨은 행)를 덮어쓴다 — 11/28 새벽 배치가 대장
+      02624~02638(15행)을 덮어쓴 사고의 원인. 여기서는 전체 값을 읽어(숨은 행 포함) 끝 행을 직접 센다."""
+    if not rows:
+        return
+    start = len(ws.get_all_values()) + 1
+    end = start + len(rows) - 1
+    if end > ws.row_count:
+        ws.add_rows(end - ws.row_count)
+    width = max(len(r) for r in rows)
+    padded = [list(r) + [""] * (width - len(r)) for r in rows]
+    ws.update(range_name=f"A{start}:{get_column_letter(width)}{end}", values=padded, value_input_option="RAW")
+
+
 def _upsert_summary_row(spreadsheet, target_date_display, counts, symbol, log):
     """
     ★교훈의 코드화: 총괄현황표 기록 — 상태는 항상, 숫자는 성공 시에만.
@@ -90,7 +106,7 @@ def _upsert_summary_row(spreadsheet, target_date_display, counts, symbol, log):
                 new_row[j] = v
         new_row[st_i] = this_attempt
         new_row[lg_i] = log
-        ws.append_row(new_row)
+        _write_rows_at_end(ws, [new_row])   # ★2026-11-29 append_row 대체(필터 덮어쓰기 방지)
     else:
         old_status = all_values[row_num - 1][st_i] if st_i < len(all_values[row_num - 1]) else ""
         if "🟢" in str(symbol):
@@ -223,7 +239,7 @@ def upload_to_google_sheet(total_len, target_laws, target_date=TARGET_DATE, stat
                         print(f"  ✨ [Insert] {new_id}")
 
                 if new_rows_to_append:
-                    ws_main.append_rows(new_rows_to_append)
+                    _write_rows_at_end(ws_main, new_rows_to_append)   # ★2026-11-29 append_rows 대체(필터 덮어쓰기 방지)
 
             except Exception as e:
                 print(f"  ⚠️ {MAIN_SHEET_NAME} 시트 적재 실패: {e}")
@@ -283,7 +299,7 @@ def export_held_laws_to_sheet(kb):
                 "",  # 검토상태 — 담당자가 직접 기입
             ])
         if new_rows:
-            ws.append_rows(new_rows)
+            _write_rows_at_end(ws, new_rows)   # ★2026-11-29 append_rows 대체(필터 덮어쓰기 방지)
             print(f"  📋 [보류목록] {len(new_rows)}건 시트 반영")
     except Exception as e:
         print(f"  ⚠️ 보류목록 시트 내보내기 실패: {e}")
