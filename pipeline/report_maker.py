@@ -164,7 +164,7 @@ def fetch_main_ledger_values():
         return []
 
 
-def upload_to_google_sheet(total_len, target_laws, target_date=TARGET_DATE, status="🟢 정상 작동", log="특이사항 없음"):
+def upload_to_google_sheet(total_len, target_laws, target_date=TARGET_DATE, status="🟢 정상 작동", log="특이사항 없음", write_summary=True):
     """[Q-RADAR] 통합 대장(24칸) Upsert + 총괄현황표 기록(상태 항상·숫자 성공만)"""
     if not GCP_SERVICE_ACCOUNT_JSON or not GOOGLE_SHEET_URL:
         print("  ⚠️ 구글 시트 설정 정보가 없어 적재를 건너뜁니다.")
@@ -192,7 +192,8 @@ def upload_to_google_sheet(total_len, target_laws, target_date=TARGET_DATE, stat
                     symbol = s
                     break
             counts = [total_len, high, simple, preferred] if symbol == "🟢" else None
-            _upsert_summary_row(spreadsheet, display_date, counts, symbol, log)
+            if write_summary:   # ★2026-12-07 (3-6) 이어받기의 구간 저장은 총괄현황표를 건드리지 않는다(False). 평소에는 True — 종전과 동일
+                _upsert_summary_row(spreadsheet, display_date, counts, symbol, log)
         except Exception as e:
             print(f"  ⚠️ 총괄현황표 관제 데이터 기록 실패: {e}")
 
@@ -653,3 +654,186 @@ def send_webhook_with_file(fname, total, high, simple, preferred=0, target_date=
             requests.post(WEBHOOK_URL, data=summary_data)
         print("  ✅ 웹훅 전송 성공!")
     except Exception as e: print(f"  ❌ 웹훅 에러: {e}")
+
+
+# ==========================================
+# 4. ★2026-12-07 (청사진 3-6) 이어받기 — '처리진행' 탭 + 큰 날 완료 처리
+#   큰 날(시행 법령이 많은 날)을 여러 실행에 나눠 처리할 때만 쓰인다. 평소 날은 read_progress_rows(확인 1회)만 부른다.
+#   · '처리진행' 탭: 그날 이미 처리한 법령명을 적어 두는 임시 장부.
+#     ('해당없음'으로 판정된 법령은 대장에 남지 않으므로, 어디까지 했는지 알려면 따로 적어 둬야 한다)
+#     그날이 🟢 로 끝나면 그 날짜 기록은 지워진다. 사람이 손댈 필요 없는 탭.
+#   · 쓰기는 전부 '행 번호 지정' 방식(_write_rows_at_end / update) — 필터가 켜져 있어도 안전(11/29 사고 교훈).
+# ==========================================
+PROGRESS_SHEET_NAME = "처리진행"
+PROGRESS_HEADERS = ["시행일자", "법령명", "결과", "구분", "실행", "기록시각"]
+#   결과: 연관높음 / 단순관련 / 해당없음 / 보류 / AI실패 / 목록없음      구분: 자동 / 수동      실행: 그 실행의 시작 시각
+
+
+def _relay_spreadsheet():
+    creds_dict = json.loads(GCP_SERVICE_ACCOUNT_JSON.strip(), strict=False)
+    scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
+    creds = ServiceAccountCredentials.from_json_keyfile_dict(creds_dict, scope)
+    return gspread.authorize(creds).open_by_key(GOOGLE_SHEET_URL)
+
+
+def _relay_retry(fn, what=""):
+    """구글 시트의 일시 오류(분당 한도 429·5xx·시간 초과)면 잠깐 쉬고 다시 시도한다(최대 4회). 그 밖의 오류는 바로 올린다."""
+    import time as _t
+    waits = [5, 20, 65]
+    for i in range(len(waits) + 1):
+        try:
+            return fn()
+        except gspread.WorksheetNotFound:
+            raise
+        except Exception as e:
+            msg = str(e).lower()
+            transient = any(k in msg for k in ("429", "quota", "rate", "500", "502", "503", "504",
+                                               "unavailable", "timed out", "timeout", "connection"))
+            if i >= len(waits) or not transient:
+                raise
+            print(f"  ⏳ 시트 일시 오류({what}) — {waits[i]}초 뒤 재시도: {str(e)[:60]}")
+            _t.sleep(waits[i])
+
+
+def _digits8(v):
+    return "".join(ch for ch in str(v or "") if ch.isdigit())[:8]
+
+
+def _progress_dicts(values):
+    """'처리진행' 탭 값(머리글 포함) → [(원래 행, {시행일자, 법령명, 결과, 구분, 실행})]"""
+    if len(values) <= 1:
+        return []
+    idx = {h: i for i, h in enumerate(values[0])}
+
+    def cell(row, name):
+        i = idx.get(name)
+        return str(row[i]).strip() if (i is not None and i < len(row)) else ""
+
+    out = []
+    for row in values[1:]:
+        out.append((row, {"시행일자": _digits8(cell(row, "시행일자")), "법령명": cell(row, "법령명"),
+                          "결과": cell(row, "결과"), "구분": cell(row, "구분"), "실행": cell(row, "실행")}))
+    return out
+
+
+def read_progress_rows():
+    """'처리진행' 탭의 기록을 [{시행일자(YYYYMMDD), 법령명, 결과, 구분, 실행}] 로 돌려준다. 탭이 없으면 빈 리스트.
+    읽기 실패는 예외로 올린다 — '기록 없음'으로 오인하면 큰 날을 처음부터 다시 돌게 되므로 호출한 쪽이 판단한다."""
+    if not GCP_SERVICE_ACCOUNT_JSON or not GOOGLE_SHEET_URL:
+        return []
+
+    def _do():
+        try:
+            ws = _relay_spreadsheet().worksheet(PROGRESS_SHEET_NAME)
+        except gspread.WorksheetNotFound:
+            return []
+        return [d for _, d in _progress_dicts(ws.get_all_values()) if len(d["시행일자"]) == 8 and d["법령명"]]
+
+    return _relay_retry(_do, "처리진행 읽기")
+
+
+def append_progress_rows(rows):
+    """'처리진행' 탭 끝에 처리 기록을 적는다(탭이 없으면 머리글과 함께 만든다). 실패는 예외로 올린다."""
+    if not rows or not GCP_SERVICE_ACCOUNT_JSON or not GOOGLE_SHEET_URL:
+        return
+
+    def _do():
+        ws = _get_or_create_ws(_relay_spreadsheet(), PROGRESS_SHEET_NAME, PROGRESS_HEADERS)
+        _write_rows_at_end(ws, rows)
+
+    _relay_retry(_do, "처리진행 기록")
+
+
+def remove_progress_rows(should_remove):
+    """'처리진행' 탭에서 should_remove(행 dict)가 참인 행을 지운다 — 남길 행을 위로 당겨 한 번에 다시 쓴다.
+    반환: 지운 행 수. 탭이 없으면 0."""
+    if not GCP_SERVICE_ACCOUNT_JSON or not GOOGLE_SHEET_URL:
+        return 0
+
+    def _do():
+        try:
+            ws = _relay_spreadsheet().worksheet(PROGRESS_SHEET_NAME)
+        except gspread.WorksheetNotFound:
+            return 0
+        values = ws.get_all_values()
+        pairs = _progress_dicts(values)
+        if not pairs:
+            return 0
+        keep = [row for row, d in pairs if not should_remove(d)]
+        removed = len(pairs) - len(keep)
+        if not removed:
+            return 0
+        width = max(len(values[0]), max(len(row) for row, _ in pairs))
+        out = [list(r) + [""] * (width - len(r)) for r in keep] + [[""] * width for _ in range(removed)]
+        ws.update(range_name=f"A2:{get_column_letter(width)}{len(pairs) + 1}", values=out, value_input_option="RAW")
+        return removed
+
+    return _relay_retry(_do, "처리진행 정리")
+
+
+def _relay_ledger_values(what):
+    return _relay_retry(lambda: _relay_spreadsheet().worksheet(MAIN_SHEET_NAME).get_all_values(), what)
+
+
+def ledger_missing_rows(target_laws):
+    """검산: 방금 저장한 법령들이 대장에 실제로 적혔는지 다시 읽어 확인한다.
+    (법령명·시행일자로 찾고, 연관도·우대여부가 방금 분석 결과와 같은지 본다)
+    반환: 확인되지 않은 법령명 리스트(빈 리스트 = 전부 확인) / None(대장을 읽지 못함)."""
+    if not target_laws:
+        return []
+    try:
+        values = _relay_ledger_values("대장 검산")
+    except Exception as e:
+        print(f"  ⚠️ 대장 검산 읽기 실패: {str(e)[:60]}")
+        return None
+    if not values:
+        return [str(i.get("법령명", "")) for i in target_laws]
+    header = values[0]
+    try:
+        ni, di, ri, pi = (header.index(k) for k in ("법령명", "시행일자", "연관도", "우대여부"))
+    except ValueError:
+        return None
+    have = {}
+    for row in values[1:]:
+        if len(row) <= max(ni, di):
+            continue
+        have[(str(row[ni]).strip(), _digits8(row[di]))] = (
+            str(row[ri]).strip() if ri < len(row) else "", str(row[pi]).strip() if pi < len(row) else "")
+    missing = []
+    for info in target_laws:
+        key = (str(info.get("법령명", "")).strip(), _digits8(info.get("시행일자", "")))
+        want = (str(info.get("연관도", "")).strip(), str(info.get("우대여부", "")).strip())
+        if have.get(key) != want:
+            missing.append(key[0])
+    return missing
+
+
+def ledger_rows_for_date(target_date):
+    """대장에서 그 시행일자의 행을 [{칸 이름: 값}] 으로 돌려준다(큰 날 완료 집계·일일 엑셀용). 읽기 실패 시 None."""
+    try:
+        values = _relay_ledger_values("대장 읽기")
+    except Exception as e:
+        print(f"  ⚠️ 대장 읽기 실패: {str(e)[:60]}")
+        return None
+    if not values:
+        return []
+    header = values[0]
+    if "시행일자" not in header:
+        return None
+    di = header.index("시행일자")
+    want = _digits8(target_date)
+    out = []
+    for row in values[1:]:
+        if di >= len(row) or _digits8(row[di]) != want:
+            continue
+        out.append({h: (row[i] if i < len(row) else "") for i, h in enumerate(header) if h})
+    return out
+
+
+def log_day_result(target_date, counts, symbol, log):
+    """큰 날 완료 기록: 총괄현황표의 그 날짜 줄에 상태(symbol)·로그와 counts(=[총, 연관높음, 단순, 우대] 또는 None)를 적는다.
+    평소 날의 upload_to_google_sheet 가 쓰는 것과 같은 _upsert_summary_row 를 쓴다(표기 방식 동일).
+    실패는 예외로 올린다 — 완료 기록이 됐는지 호출한 쪽이 알아야 다음 실행이 마무리를 다시 할 수 있다."""
+    display_date = f"{target_date[:4]}-{target_date[4:6]}-{target_date[6:]}"
+    _relay_retry(lambda: _upsert_summary_row(_relay_spreadsheet(), display_date, counts, symbol, log), "총괄현황표 기록")
+    print(f"  🧾 총괄현황표 기록: {symbol}")

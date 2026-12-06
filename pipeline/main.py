@@ -20,7 +20,7 @@ from config import (
     DB_PATH,
 )
 
-from hrdk_law_core.scraper  import get_base_laws
+from hrdk_law_core.scraper  import get_base_laws, list_law_names, norm_law_name   # ★2026-12-07 (3-6) 이어받기: 목록만 조회·법령명 비교 키
 from hrdk_law_core.certs    import get_qnet_certs_text, get_relevant_certs_text, detect_name_change_signal, normalize_cert_string
 from hrdk_law_core.worknet  import get_worknet_job_count
 from knowledge import QRadarKB  # ★Q-RADAR: core KB + 통합 확장
@@ -32,6 +32,9 @@ from report_maker   import (
     log_run_status, fetch_main_ledger_values,
     export_held_laws_to_sheet, ensure_update_sheet_exists, read_update_instructions,
     mark_update_applied, apply_name_updates_to_ledger, read_all_aliases_for_resolve,
+    # ★2026-12-07 (3-6) 이어받기용
+    read_progress_rows, append_progress_rows, remove_progress_rows,
+    ledger_missing_rows, ledger_rows_for_date, log_day_result,
 )
 
 
@@ -98,8 +101,262 @@ def run_name_updates(kb):
         print(f"    • 지시 {len(row_nums)}건 '완료' 표시")
 
 
+# ══════════════════════════════════════════════════════════════════
+# ★2026-12-07 (청사진 3-6) 이어받기 — 큰 날을 여러 실행에 나눠 처리
+#   배경: 하루치를 '전부 수집 → 전부 분석 → 끝에 한 번 저장'하는 구조라, Actions 상한(150분) 안에 못 끝내는 날은
+#         저장 없이 강제 종료되고 다음 실행이 처음부터 다시 돈다(끝나지 않음). 실측 한계 ≈ 360건(건당 약 25초).
+#   켜는 법: 환경변수 QRADAR_SOFT_LIMIT_MIN(분). 없으면 이 구역은 전혀 실행되지 않는다 = 종전 동작(되돌리기 스위치).
+#     · 그날 법령이 QRADAR_RELAY_MIN_LAWS(기본 100)건 이하 → 종전 경로 그대로
+#     · 초과(또는 '처리진행' 탭에 그날 기록이 있음) → QRADAR_RELAY_CHUNK(기본 50)건씩
+#         수집 → 분석 → 대장 저장 → 저장 확인(검산) → '처리진행' 탭에 처리한 법령명 기록
+#     · 실행 QRADAR_SOFT_LIMIT_MIN 분이 되면 멈추고 총괄현황표에 ⏳ 를 남김 → 다음 실행이 남은 법령부터
+#     · 전부 끝나면 대장 기준으로 그날 건수를 세어 🟢 기록 + 엑셀·메일 1회 + '처리진행'의 그날 기록 삭제
+#     · AI 최종 실패 법령이 있으면 그날은 🟡, 실패 건만 다음 실행에서 재시도(QRADAR_RELAY_AI_RETRY, 기본 3회)
+#   ⚠️ 중간 상태 표기에 '정상 작동'·🟢 를 쓰지 말 것 — read_last_success_date 가 그날을 완료로 오인한다.
+# ══════════════════════════════════════════════════════════════════
+HANDOFF = "handoff"            # process_one_day 반환값: 이번 실행은 여기까지 — 남은 법령은 다음 실행이 이어받는다
+_RUN_T0 = time.time()          # 이 실행(프로세스)이 시작된 시각
+
+
+def _elapsed_min() -> float:
+    return (time.time() - _RUN_T0) / 60.0
+
+
+def _relay_cfg() -> dict:
+    def _int(name, default):
+        try:
+            return int(str(os.environ.get(name, "")).strip() or default)
+        except ValueError:
+            return default
+    limit = _int("QRADAR_SOFT_LIMIT_MIN", 0)
+    return {
+        "on": limit > 0,
+        "limit_min": limit,
+        "min_laws": max(_int("QRADAR_RELAY_MIN_LAWS", 100), 1),
+        "chunk": max(_int("QRADAR_RELAY_CHUNK", 50), 1),
+        "ai_retry": max(_int("QRADAR_RELAY_AI_RETRY", 3), 0),
+    }
+
+
+def _relay_time_up(cfg: dict) -> bool:
+    return bool(cfg.get("on")) and _elapsed_min() >= cfg["limit_min"]
+
+
+def _relay_purge_stale(first_pending: str) -> None:
+    """'처리진행' 탭에서 지나간 날짜의 자동 실행 기록을 지운다(가장 이른 처리 대상일보다 앞선 것 — 다시 쓰일 일이 없음).
+    수동 실행 기록은 건드리지 않는다. 실패해도 본 처리에는 영향 없음."""
+    if not _relay_cfg()["on"]:
+        return
+    try:
+        n = remove_progress_rows(lambda r: r.get("구분") != "수동" and r.get("시행일자", "") < first_pending)
+        if n:
+            print(f"  🧹 '처리진행' 탭: 지나간 날짜 기록 {n}행 정리")
+    except Exception as e:
+        print(f"  ⚠️ '처리진행' 탭 정리 건너뜀(치명 아님): {str(e)[:60]}")
+
+
+def _relay_route(target_date, kb, qnet_certs_text, run_note, cfg):
+    """그날이 '큰 날'(또는 이어받는 중인 날)인지 판단한다.
+    반환 None  = 평소 날 → 호출한 쪽(process_one_day)이 종전 경로를 그대로 진행
+    반환 그 외 = 구간 처리 결과(True 완료 / False 실패 / HANDOFF 다음 실행이 이어받음)"""
+    names = list_law_names(api_key=LAW_API_KEY, target_date=target_date, attempts=2, wait=5)
+    try:
+        prog_all = read_progress_rows()
+    except Exception as e:
+        print(f"  ⚠️ '처리진행' 탭 읽기 실패: {str(e)[:60]}")
+        prog_all = None
+    day_prog = [r for r in (prog_all or []) if r.get("시행일자") == target_date]
+
+    if names is None:
+        if day_prog:
+            print(f"  ❌ [{target_date}] 이어받는 중인 날짜인데 법령 목록을 받지 못함 — 이번 실행은 건너뛰고 다음 실행이 재시도")
+            return False
+        return None                      # 평소: 종전 경로가 직접 목록을 다시 받는다(실패 처리도 종전대로)
+    if prog_all is None:
+        if len(names) > cfg["min_laws"]:
+            print(f"  ❌ [{target_date}] 큰 날({len(names)}건)인데 '처리진행' 탭을 읽지 못함 — 이번 실행은 건너뛰고 다음 실행이 재시도")
+            return False
+        return None
+    if len(names) <= cfg["min_laws"] and not day_prog:
+        print(f"  ℹ️ [{target_date}] 시행 법령 {len(names)}건 — 기준({cfg['min_laws']}건) 이하라 종전 경로로 처리")
+        return None                      # 평소 날 — 종전 경로 그대로
+    return _process_big_day(target_date, kb, qnet_certs_text, run_note, names, day_prog, cfg)
+
+
+def _process_big_day(target_date, kb, qnet_certs_text, run_note, names_all, day_prog, cfg):
+    """큰 날 구간 처리: chunk 건씩 '수집 → 분석 → 대장 저장 → 저장 확인 → 처리진행 기록'을 반복한다.
+    분석 자체는 process_one_day(구간 모드)가 종전 코드 그대로 수행한다(법령 1건 처리 로직은 한 벌뿐)."""
+    from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+    _kst = _tz(_td(hours=9))
+    kind = "수동" if os.environ.get("MANUAL_DATE", "").strip() else "자동"
+    run_stamp = _dt.fromtimestamp(_RUN_T0, _kst).strftime("%m/%d %H:%M")
+    total = len(names_all)
+
+    # 1) 지금까지의 처리 기록 → 법령별 최신 결과 / AI실패 횟수 / 몇 번째 실행인지
+    latest, fails, runs = {}, {}, set()
+    for r in day_prog:
+        n = r.get("법령명", "")
+        latest[n] = r.get("결과", "")
+        if r.get("결과") == "AI실패":
+            fails[n] = fails.get(n, 0) + 1
+        if r.get("실행"):
+            runs.add(r["실행"])
+    runs.add(run_stamp)
+
+    # 목록 이상 방어: 기록된 법령의 절반 이상이 오늘 받은 목록에 없으면 목록이 잘못 온 것으로 보고 이번 실행은 보류
+    if latest and len(set(latest) & set(names_all)) * 2 < len(latest):
+        print(f"  ❌ [{target_date}] 법령 목록 이상(기록 {len(latest)}건 중 {len(set(latest) & set(names_all))}건만 목록에 있음)"
+              f" — 이번 실행은 건너뛰고 다음 실행이 재시도")
+        return False
+
+    todo_new = [n for n in names_all if n not in latest]
+    # AI실패 재시도 대상: 자동 실행은 한도(ai_retry)까지만. 수동 실행은 사람이 직접 요청한 것이므로 한도 없이 다시 시도한다.
+    todo_retry = [n for n in names_all if latest.get(n) == "AI실패"
+                  and (kind == "수동" or fails.get(n, 0) <= cfg["ai_retry"])]
+    todo = todo_new + todo_retry
+    print(f"\n🧩 [{target_date}] 큰 날 구간 처리 — 총 {total}건 · 이미 처리 {total - len(todo_new)}건 · 이번 대상 {len(todo)}건"
+          f"(새로 {len(todo_new)} / AI실패 재시도 {len(todo_retry)}) · 묶음 {cfg['chunk']}건 · 시간 예산 {cfg['limit_min']}분")
+
+    if not todo:
+        if any(latest.get(n) == "AI실패" for n in names_all):
+            print("  ℹ️ 남은 것은 재시도 한도까지 실패한 법령뿐 — 추가 처리 없음(그날 상태 🟡 유지)")
+            return True
+        # 분석은 전부 끝났는데 완료 기록만 못 남긴 경우(완료 단계에서 끊김) → 완료 처리만 다시
+        return _finish_big_day(target_date, run_note, total, names_all, latest, True, runs, cfg, fails)
+
+    newly, stop = {}, ""
+    size = cfg["chunk"]
+    for ci in range(0, len(todo), size):
+        if _relay_time_up(cfg):
+            stop = "time"
+            break
+        chunk = todo[ci:ci + size]
+        print(f"\n🧩 구간 {ci // size + 1}/{(len(todo) + size - 1) // size} — {len(chunk)}건 수집 (경과 {_elapsed_min():.0f}분)")
+        laws = get_base_laws(api_key=LAW_API_KEY, target_date=target_date,
+                             only_names={norm_law_name(n) for n in chunk})
+        if laws is None:
+            stop = "collect"
+            break
+        got = {str(l.get("법령명", "")) for l in laws}
+        ctx = {"cfg": cfg}
+        if laws:
+            process_one_day(target_date, kb, qnet_certs_text, run_note=run_note, prefetched_laws=laws, _relay=ctx)
+        targets = ctx.get("target_laws", [])
+        results = ctx.get("all_results", [])
+
+        # 저장 ① 대장(관련 법령만 — 종전과 같은 Upsert 함수). 총괄현황표는 건드리지 않는다.
+        if targets:
+            upload_to_google_sheet(total, targets, target_date=target_date, write_summary=False)
+            missing = ledger_missing_rows(targets)
+            if missing is None or missing:
+                print(f"  ❌ 대장 저장 확인 실패({'읽기 불가' if missing is None else str(len(missing)) + '건 미확인'})"
+                      f" — 이 구간은 '처리됨'으로 적지 않고 멈춤(다음 실행이 이 구간부터 다시)")
+                stop = "save"
+                break
+            for law_info in targets:
+                try:
+                    kb.upsert_unified(law_info)
+                except Exception as e:
+                    print(f"  ⚠️ SQLite 저장 실패 ({law_info.get('법령명', '')}): {e}")
+
+        # 저장 ② 처리진행에 적을 내용 준비 — 실제 기록은 대장 저장 확인(①)과 보류목록 반영(③) 뒤 맨 마지막에 한다
+        #   (순서가 바뀌면 저장 안 된 법령이 '처리됨'으로 남는다)
+        now = _dt.now(_kst).strftime("%Y-%m-%d %H:%M")
+        rows = []
+        for r in results:
+            n = str(r.get("법령명", ""))
+            detail = str(r.get("상세 분석결과", ""))
+            if "AI 분석 최종 실패" in detail:
+                res = "AI실패"
+            elif "AI 분석 보류" in detail:
+                res = "보류"
+            else:
+                res = str(r.get("연관도", "") or "해당없음")
+            rows.append([target_date, n, res, kind, run_stamp, now])
+            newly[n] = res
+        # 목록에는 있는데 원문 수집 결과에 없는 법령(드묾: 그사이 목록에서 빠진 경우) — 건너뛰기만 하면 그날이 끝나지 않으므로
+        #   '목록없음'으로 적고 보류목록에 남긴다(조용히 버리지 않음).
+        for n in chunk:
+            if n not in got:
+                rows.append([target_date, n, "목록없음", kind, run_stamp, now])
+                newly[n] = "목록없음"
+                try:
+                    kb.add_held_law(law_name=n, enforce_date=target_date, ministry="",
+                                    hold_reason="수집 불가 — 목록에는 있었으나 원문 수집 때 목록에서 빠짐(이어받기 구간 처리) · 확인 필요",
+                                    law_link=f"https://www.law.go.kr/법령/{n}")
+                except Exception as he:
+                    print(f"      ⚠️ 보류 로그 기록 실패: {he}")
+        # 저장 ③ 보류목록 — '처리됨'으로 적기 전에 반영한다(종전과 같은 함수).
+        #   실행 끝에 한 번만 하면, 도중에 강제 종료된 실행의 보류 법령(직제 등)이 보류목록에서 빠진다.
+        print("📋 보류목록 시트 반영...")
+        export_held_laws_to_sheet(kb)
+        if rows:
+            append_progress_rows(rows)
+        if ctx.get("cut"):
+            stop = "time"
+            break
+
+    latest.update(newly)
+    left = [n for n in names_all if n not in latest]
+    if left:
+        why = {"time": f"실행 {cfg['limit_min']}분 도달", "collect": "법제처 수집 실패로 중단",
+               "save": "시트 저장 확인 실패로 중단"}.get(stop, "중단")
+        log = (f"{run_note}이어받기 — 총 {total}건 중 {total - len(left)}건 처리, "
+               f"남은 {len(left)}건은 다음 실행이 이어서 처리 ({why})")
+        log_run_status("⏳", log, target_date=target_date)
+        print(f"\n⏳ [{target_date}] {log}")
+        return False if stop in ("collect", "save") else HANDOFF
+    if stop in ("collect", "save"):
+        print(f"  ❌ [{target_date}] AI실패 재시도 중 {'법제처 수집' if stop == 'collect' else '시트 저장 확인'} 실패 — 다음 실행이 재시도")
+        return False
+    for n, res in newly.items():
+        if res == "AI실패":
+            fails[n] = fails.get(n, 0) + 1
+    return _finish_big_day(target_date, run_note, total, names_all, latest, bool(todo_new), runs, cfg, fails)
+
+
+def _finish_big_day(target_date, run_note, total, names_all, latest, send_report, runs, cfg, fails):
+    """큰 날 완료 처리: 그날 대장 행을 다시 세어 총괄현황표에 기록 → 엑셀·메일 → '처리진행'의 그날 기록 삭제.
+    send_report: 이번 실행에서 새 법령을 처리해 완료에 이른 경우 True. AI실패 재시도만 한 실행은 🟢 가 됐을 때만 보고한다."""
+    ai_failed = [n for n in names_all if latest.get(n) == "AI실패"]
+    day_rows = ledger_rows_for_date(target_date)
+    if day_rows is None:
+        log_run_status("⏳", f"{run_note}이어받기 — 분석은 끝났고 완료 집계만 남음(대장 읽기 실패) — 다음 실행이 마무리",
+                       target_date=target_date)
+        return HANDOFF
+    rel = [r for r in day_rows if str(r.get("연관도", "")).strip() in ("연관높음", "단순관련")]
+    high = sum(1 for r in rel if str(r.get("연관도", "")).strip() == "연관높음")
+    simple = len(rel) - high
+    pref = sum(1 for r in rel if str(r.get("우대여부", "")).strip() == "O")
+    if ai_failed:
+        symbol, counts = "🟡", None      # 건수는 성공(🟢)일 때만 — 종전 원칙 그대로
+        shown = ", ".join(ai_failed[:3]) + (f" 외 {len(ai_failed) - 3}건" if len(ai_failed) > 3 else "")
+        more = any(fails.get(n, 0) <= cfg["ai_retry"] for n in ai_failed)     # 자동 재시도가 아직 남았는가
+        tail = ("실패 건만 다음 실행에서 재시도." if more
+                else f"재시도 한도({cfg['ai_retry']}회)까지 실패 — 분석되지 않음, 확인 필요.")
+        log = (f"{run_note}총 {total}건 중 {len(rel)}건 매칭. AI실패 {len(ai_failed)}건({shown}) — {tail}"
+               f" (큰 날 구간 처리 · 실행 {len(runs)}회째)")
+    else:
+        symbol, counts = "🟢", [total, high, simple, pref]
+        log = f"{run_note}총 {total}건 중 {len(rel)}건 매칭. AI실패 0건. (큰 날 구간 처리 · 실행 {len(runs)}회로 완료)"
+    log_day_result(target_date, counts, symbol, log)
+    print(f"\n{'✅' if symbol == '🟢' else '🟡'} [{target_date}] 큰 날 처리 {'완료' if symbol == '🟢' else '1차 완료(일부 AI 실패)'} — {log}")
+
+    if send_report or symbol == "🟢":
+        print("📊 엑셀 보고서 생성...")
+        excel_filename = create_excel_report(rel, target_date=target_date, total_len=total)
+        print("🚀 웹훅 전송...")
+        send_webhook_with_file(excel_filename, total, high, simple, preferred=pref, target_date=target_date)
+    if symbol == "🟢":
+        try:
+            remove_progress_rows(lambda r: r.get("시행일자") == target_date)
+        except Exception as e:
+            print(f"  ⚠️ '처리진행' 탭 정리 실패(치명 아님 — 다음 실행이 정리): {str(e)[:60]}")
+    return True
+
+
 def process_one_day(target_date: str, kb, qnet_certs_text: str, run_note: str = "",
-                    prefetched_laws: list | None = None) -> bool:
+                    prefetched_laws: list | None = None, _relay: dict | None = None) -> bool:
     """하루치 수집·분석·저장·보고. 반환: 성공 여부(수집 실패 시 False).
     run_note: 수동 실행 시 로그에 붙일 접두어 (예: '[수동 6/17 실행] ').
     prefetched_laws: 미리 스크랩해둔 법령 리스트. 주어지면 법제처를 재호출하지 않고
@@ -111,6 +368,15 @@ def process_one_day(target_date: str, kb, qnet_certs_text: str, run_note: str = 
     _digits = "".join(ch for ch in str(target_date or "") if ch.isdigit())
     if len(_digits) >= 4:
         _cert_year = int(_digits[:4])
+
+    # ── ★2026-12-07 (3-6) 이어받기: 큰 날(또는 이어받는 중인 날)만 구간 처리 경로로 보낸다 ──
+    #    QRADAR_SOFT_LIMIT_MIN 이 없으면(로컬·되돌림) 이 블록은 아무 일도 하지 않는다 → 종전과 완전히 같다.
+    if prefetched_laws is None and _relay is None:
+        _cfg = _relay_cfg()
+        if _cfg["on"]:
+            _routed = _relay_route(target_date, kb, qnet_certs_text, run_note, _cfg)
+            if _routed is not None:
+                return _routed
 
     if prefetched_laws is not None:
         laws = prefetched_laws
@@ -135,6 +401,11 @@ def process_one_day(target_date: str, kb, qnet_certs_text: str, run_note: str = 
 
     print(f"\n🏎️  총 {len(laws)}건 분석 시작...")
     for idx, law in enumerate(laws):
+        # ★(3-6) 구간 모드에서 시간 예산이 다 되면 여기서 멈춘다 — 남은 법령은 기록되지 않으므로 다음 실행이 이어받는다
+        if _relay is not None and _relay_time_up(_relay["cfg"]):
+            _relay["cut"] = True
+            print(f"  ⏳ 실행 {_relay['cfg']['limit_min']}분 도달 — 이 구간의 남은 {len(laws) - idx}건은 다음 실행으로 넘김")
+            break
         print(f"  [{idx+1}/{len(laws)}] 🔍 {law['법령명']}")
         t0 = time.time()
 
@@ -205,10 +476,16 @@ def process_one_day(target_date: str, kb, qnet_certs_text: str, run_note: str = 
             print(f"    ⏩ [분석 실패: {law['error_msg']}] ({elapsed:.1f}초)")
 
     # 패자부활전
+    if _relay is not None and _relay.get("cut"):
+        failed_queue = []   # ★(3-6) 시간 예산이 다 됐으면 패자부활전도 다음 실행으로 — 기록되지 않으므로 다음 실행이 다시 분석한다
     if failed_queue:
         print(f"\n🚑 패자부활전 {len(failed_queue)}건... (20초 대기)")
         time.sleep(20)
         for law in failed_queue:
+            if _relay is not None and _relay_time_up(_relay["cfg"]):   # ★(3-6) 재시도 도중 시간 예산 도달
+                _relay["cut"] = True
+                print("  ⏳ 시간 예산 도달 — 남은 재시도는 다음 실행으로 넘김")
+                break
             print(f"  [재시도] {law['법령명']}... ", end="", flush=True)
             success, is_related, law_info = run_ai_analysis(law, get_relevant_certs_text(law.get("원본", ""), year=_cert_year), attempt_count=3)
             if success:
@@ -239,6 +516,13 @@ def process_one_day(target_date: str, kb, qnet_certs_text: str, run_note: str = 
                     "상세 분석결과": f"AI 분석 최종 실패 (사유: {final_err})",
                     "연관도": "해당없음", "검토필요": "O", "워크넷 실시간 구인건수": "-",
                 })
+
+    if _relay is not None:
+        # ★(3-6) 구간 모드: 여기까지의 분석 결과만 돌려준다. 저장·보고(대장·총괄현황표·엑셀·메일)는
+        #   호출한 쪽(_process_big_day)이 맡는다 — 아래 종전 마무리는 실행하지 않는다.
+        _relay["target_laws"] = target_laws
+        _relay["all_results"] = all_results
+        return True
 
     # 구글 시트 & 보고서 — ★시트 먼저(MST_ID 발급) → 그다음 SQLite (ID 없는 upsert가 서로 덮어쓰는 버그 방지)
     print("\n📝 구글 시트 적재...")
@@ -331,6 +615,10 @@ def main():
             sys.exit(1)
         qnet_certs_text = get_qnet_certs_text()
         ok = process_one_day(manual_date, kb, qnet_certs_text, run_note="[수동 실행] ")
+        if ok == HANDOFF:   # ★(3-6) 큰 날짜를 시간 예산까지 처리하고 멈춘 경우 — 실패가 아님
+            print(f"\n⏳ [수동 실행] {manual_date} — 시간 예산까지 처리하고 멈췄습니다."
+                  f" 같은 날짜로 수동 실행을 한 번 더 누르면 남은 법령부터 이어서 처리합니다.")
+            return
         # ⚠️ mark_done 호출하지 않음 — 수동 실행이 자동 백필을 꼬이게 하면 안 됨
         print(f"\n🎉 [수동 실행 종료] {manual_date} 처리 {'성공' if ok else '실패'}")
         if not ok:
@@ -390,6 +678,7 @@ def main():
     print(f"📋 처리 대상 {len(dates)}일: {dates[0]} ~ {dates[-1]}")
     if len(dates) > 10:
         print(f"   ⚠️ 밀린 날짜 {len(dates)}일. 순서대로 모두 처리합니다.")
+    _relay_purge_stale(dates[0])   # ★(3-6) '처리진행' 탭의 지나간 날짜 기록 정리(이어받기가 꺼져 있으면 아무 일도 안 함)
 
     # ── 3. 종목 텍스트는 1회만 로드 후 재사용 ─────────────
     qnet_certs_text = get_qnet_certs_text()
@@ -398,9 +687,16 @@ def main():
     done, failed = 0, 0
     for d in dates:
         try:
-            if process_one_day(d, kb, qnet_certs_text):
+            _res = process_one_day(d, kb, qnet_certs_text)
+            if _res == HANDOFF:   # ★(3-6) 큰 날을 시간 예산까지 처리하고 멈춤 — 실패가 아니라 '다음 실행이 이어받음'
+                print(f"  ⏳ [{d}] 이어받기 — 남은 법령은 다음 실행이 이어서 처리합니다. (뒤 날짜는 그다음에)")
+                break
+            if _res:
                 mark_done(kb, d)
                 done += 1
+                if _relay_time_up(_relay_cfg()):   # ★(3-6) 시간 예산이 다 됐으면 다음 날짜는 다음 실행에
+                    print("  ⏳ 실행 시간 예산 도달 — 남은 날짜는 다음 실행에서 처리합니다.")
+                    break
             else:
                 failed += 1
                 print(f"  ⏸️ [{d}] 수집 실패로 백필 중단. 다음 실행에서 이어서 처리합니다.")
