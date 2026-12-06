@@ -502,3 +502,57 @@ def get_law_version(api_key: str, law_name: str, enforce_date: str, prom_num: st
     if rec is not None:
         rec["판본출처"] = f"eflaw MST={pick['mst']} [{pick['status']}] 공포 {pick['prom_date']} 제{pick['prom_num']}호"
     return rec
+
+
+def list_law_names(api_key: str, target_date: str, attempts: int = 3, wait: int = 20) -> list | None:
+    """★2026-12-07 (청사진 3-6 이어받기) 특정 일자 시행 법령의 '이름 목록'만 받는다 — 원문·별표는 받지 않는다.
+    get_base_laws 와 같은 목록 조회(efYd·display=100·페이지 순회)와 같은 중복 제거(같은 이름은 첫 번째만,
+    법령일련번호 없는 항목 제외)를 쓴다.
+    용도: 그날 법령이 몇 건인지 먼저 알고, 큰 날은 get_base_laws(only_names=…) 로 끊어서 수집하기 위함.
+    반환: 법령명 리스트(법제처 목록 순서, 0건이면 빈 리스트) / None(목록 조회 실패·차단 응답)."""
+    session = _build_session()
+    names, seen = [], set()
+    page = 1
+    while True:
+        search_url = (
+            f"https://www.law.go.kr/DRF/lawSearch.do"
+            f"?OC={api_key}&target=law&type=XML"
+            f"&efYd={target_date}~{target_date}&display=100&page={page}"
+        )
+        root = None
+        for attempt in range(1, attempts + 1):
+            try:
+                response = session.get(search_url, headers=HEADERS, timeout=30)
+                if response.status_code != 200:
+                    raise ValueError(f"HTTP {response.status_code}")
+                text = response.text
+                if not text.strip():
+                    raise ValueError("빈 응답")
+                if "검증에 실패" in text:
+                    raise ValueError("법제처 차단 응답(사용자 정보 검증 실패)")
+                root = ET.fromstring(text)
+                # 정상 목록 응답에는 totalCnt 가 있다. 그것도 없고 법령도 없으면 목록이 아닌 응답 → '0건'으로 오인하지 않는다.
+                if page == 1 and root.find(".//totalCnt") is None and not root.findall(".//law"):
+                    raise ValueError("목록 형식이 아닌 응답(totalCnt 없음)")
+                break
+            except Exception as e:
+                root = None
+                if attempt >= attempts:
+                    print(f"  ❌ [목록만 조회] {page}페이지 실패: {str(e)[:60]}")
+                    return None
+                print(f"  ⚠️ [목록만 조회 재시도 {attempt}/{attempts}] {page}페이지({str(e)[:40]}). {wait}초 대기...")
+                time.sleep(wait)
+        law_nodes = root.findall(".//law")
+        if not law_nodes:
+            break
+        for law in law_nodes:
+            law_id = law.findtext("법령일련번호", "")
+            law_name = law.findtext("법령명한글", "").strip()
+            if not law_id or law_name in seen:
+                continue
+            seen.add(law_name)
+            names.append(law_name)
+        if len(law_nodes) < 100:
+            break
+        page += 1
+    return names
