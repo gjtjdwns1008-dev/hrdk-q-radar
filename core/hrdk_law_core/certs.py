@@ -228,7 +228,7 @@ def _load_alias_map() -> dict:
     return dict(_runtime_alias_overrides)
 
 
-def resolve_current_name(cert_name: str) -> str:
+def resolve_current_name(cert_name: str, year=None) -> str:   # ★2026-12-11 year 추가(연도 전환 대비)
     """
     어떤 종목명(구명칭/표기변형 포함)을 받아 현행 명칭으로 변환합니다.
 
@@ -239,6 +239,11 @@ def resolve_current_name(cert_name: str) -> str:
       3) 더 못 바꾸면 그 값 반환 (신설/미등록 종목은 원본 유지)
 
     ※ 순환(A→B→A) 방지: 이미 거쳐간 이름은 다시 적용하지 않고 멈춤.
+
+    ★2026-12-11: year(법령 시행일자 연도)를 주면 '그 연도 종목 목록'을 현행 기준으로 삼는다.
+      종전에는 연도와 무관하게 기본 파일(2026)만 봐서, 2027년 법령에 구명칭(예: 기상기사)이 적혀 있으면
+      "2026 목록에 있는 현행명"으로 판단해 별칭 변환을 건너뛰었고, 뒤이은 2027 사전 대조에서 탈락했다.
+      year 미지정이면 종전과 완전히 같은 동작(기본 파일).
     """
     cur = cert_name
     seen = set()
@@ -246,7 +251,7 @@ def resolve_current_name(cert_name: str) -> str:
         norm = _normalize_cert(cur)
 
         # 1) 현행 종목 목록에 있으면 그게 최종 → 그 표기로 반환
-        for _field, name in _load_rows():
+        for _field, name in _load_rows(year):   # ★2026-12-11 기본 파일 고정 → 그 연도 목록
             if _normalize_cert(name) == norm:
                 return name
 
@@ -394,7 +399,7 @@ def normalize_cert_string(raw, year=None):
             seen.add(std_name); kept.append(std_name)
 
     for t in toks:
-        name = resolve_current_name(t)
+        name = resolve_current_name(t, year=year)   # ★2026-12-11 사전 대조와 같은 연도로 별칭 변환
         std = dnorm.get(_normalize_cert(name))
         if std:
             _add(std)
