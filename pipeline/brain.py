@@ -305,7 +305,7 @@ def _grades_from(text_grades: str, above: bool) -> list:
     return list(dict.fromkeys(out))
 
 
-def _grade_generic_expand(info, law_text: str) -> tuple:
+def _grade_generic_expand(info, law_text: str, year=None) -> tuple:   # ★2026-12-15 year 추가(연도 전환 대비)
     """R6 ★V27.4 교정형 / V27.6 꼴①만. 문구조사(2026-10-15)와 운영 실측으로 정탐만 확인된 꼴만 자동 확장한다.
       꼴① 전문직 나열 속 등급: '변호사, 변리사, 공인회계사, 건축사 또는 기술사의 자격이 있는 사람' (상생협력법·기술이전법 시행령) — 같은 줄 앞 160자에 분야 한정어 없을 때
       (꼴② '「국가기술자격법」에 따른 등급+자격'은 표 칸 줄바꿈으로 한정어를 놓치는 오탐이 있어 V27.6에서 제거)
@@ -324,7 +324,7 @@ def _grade_generic_expand(info, law_text: str) -> tuple:
         scope = scope[nl + 1:] if nl >= 0 else scope
         if any(p in scope for p in _PROFESSIONS) and "자격" in m.group(0):      # '…의 자격'·'… 자격'만('이상'만 붙은 것은 제외)
             prev_tok = re.search(r"([가-힣]+)\s+$", law_text[max(0, m.start() - 16):m.start()])
-            stems_all = {re.sub(r"\(.*?\)$", "", n) for n in _cert_names()}
+            stems_all = {re.sub(r"\(.*?\)$", "", n) for n in _cert_names(year)}   # ★2026-12-15 그 법령 시행 연도의 종목 목록으로
             if prev_tok and (prev_tok.group(1) + m.group(1)) in stems_all:
                 continue
             for g in _grades_from(m.group(1), False):
@@ -334,7 +334,7 @@ def _grade_generic_expand(info, law_text: str) -> tuple:
     if not grades:
         return [], ""
     listed = {c.strip() for c in certs_raw.split(",") if c.strip()}
-    add = [n for n in _cert_names() if _grade_of(n) in grades and n not in listed]
+    add = [n for n in _cert_names(year) if _grade_of(n) in grades and n not in listed]   # ★2026-12-15 그 법령 시행 연도의 종목 목록으로
     if not add:
         return [], ""
     return add, f"등급 통칭 확장(R6): {' / '.join(dict.fromkeys(how))} → {', '.join(f'{g} 전체' for g in grades)} {len(add)}종 추가"
@@ -371,7 +371,7 @@ def _unseen_certs(info, law_text: str) -> list:
     return out
 
 
-def _literal_cert_guard(info, law_text: str) -> tuple:
+def _literal_cert_guard(info, law_text: str, year=None) -> tuple:   # ★2026-12-15 year 추가(연도 전환 대비)
     """R7 ★2026-10-15. 사전 종목명(괄호 꼬리 제외)이 원문에 글자 그대로 있는데 종목에 없으면 그 이름들을 돌려준다.
     '복어 조리 자격'처럼 조리 자격 문언은 조리기능사·산업기사로 환산. 반환: (누락 종목 목록, 사유 문구)"""
     if not law_text:
@@ -379,7 +379,7 @@ def _literal_cert_guard(info, law_text: str) -> tuple:
     certs_raw = str(info.get("관련 종목", "")).strip()
     if "[전종목]" in certs_raw.replace(" ", ""):
         return [], ""
-    names = _cert_names()
+    names = list(dict.fromkeys(_cert_names(year) + _cert_names()))   # ★2026-12-15 그 법령 시행 연도 목록 + 기본 목록(옛 이름·폐지 종목도 계속 잡도록 합쳐서 대조)
     if not names:
         return [], ""
     listed = {c.strip() for c in certs_raw.split(",") if c.strip()}
@@ -474,12 +474,12 @@ def _grade_generic_guard(info, law_text: str):
     return " / ".join(notes)
 
 
-def _apply_review_guards(info, law_text: str = ""):
+def _apply_review_guards(info, law_text: str = "", year=None):   # ★2026-12-15 year 추가 — 없으면 종전과 동일(기본 목록)
     """R1 해당없음+사유빈칸→X / R2 사유있음→O / R3 O+사유빈칸→자동문구 /
     R4 우대O 연동 위반→O / R5 우대O+신뢰도 보통·낮음→O / ★V27.4 R7 원문 글자 종목 자동 추가 · R6 두 꼴 등급 통칭 자동 확장(교정, 신호 아님)"""
     # ★V27.4 교정형 방어망 — 기계가 글자로 확인한 것은 고치고, 사람 신호(검토필요 O)는 모델 자신의 불확실(R1~R5)로만 남긴다
     notes = []
-    missing, r7 = _literal_cert_guard(info, law_text)
+    missing, r7 = _literal_cert_guard(info, law_text, year)
     if missing:
         if str(info.get("연관도", "")).strip() == "해당없음":
             _append_reason(info, "해당없음 판정인데 원문에 종목명이 글자 그대로 있음: " + ", ".join(missing[:6]) + "(R7) — 판정 재확인")
@@ -487,7 +487,7 @@ def _apply_review_guards(info, law_text: str = ""):
             cur = [c.strip() for c in str(info.get("관련 종목", "")).split(",") if c.strip()]
             info["관련 종목"] = ", ".join(dict.fromkeys(cur + missing))
             notes.append(f"원문 대조로 추가(R7): {', '.join(missing)}")
-    add6, note6 = _grade_generic_expand(info, law_text)
+    add6, note6 = _grade_generic_expand(info, law_text, year)
     if add6:
         cur = [c.strip() for c in str(info.get("관련 종목", "")).split(",") if c.strip()]
         info["관련 종목"] = ", ".join(dict.fromkeys(cur + add6))
@@ -939,7 +939,10 @@ def run_ai_analysis(law, qnet_certs_text, attempt_count=5):
         }
 
         # ── ★2026-09-16 후처리 방어망 R1~R5 (자동 교정이 아니라 '검토필요'로 넘김) ──
-        _apply_review_guards(law_info, str(law.get("원본", "")))   # ★2026-10-14 R6 는 원문이 필요
+        # ★2026-12-15 방어망(R6·R7)도 뒤의 사전 정규화(main.py)와 같은 연도 목록을 보도록 시행일자 연도를 넘긴다
+        _yd = "".join(ch for ch in str(law.get("시행일자", "") or "") if ch.isdigit())
+        _law_year = int(_yd[:4]) if len(_yd) >= 4 else None
+        _apply_review_guards(law_info, str(law.get("원본", "")), year=_law_year)   # ★2026-10-14 R6 는 원문이 필요
 
         return True, 연관도, law_info
 
