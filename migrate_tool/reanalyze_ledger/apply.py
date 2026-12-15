@@ -72,15 +72,18 @@ def plan_changes(approved: list[dict], header: list[str], rows: list[dict], forc
         if len(hits) > 1:
             skipped.append((mid, a["법령명"], f"대장에 MST_ID 중복 {len(hits)}행 — 정리 후 재시도")); continue
         cur = hits[0]
-        # run 이후 시트가 바뀌었는지: 대장 현재값 vs 대조 엑셀의 구_ 값
-        drift = [c for c in C.ANALYSIS_COLS if not C.same_value_col(c, cur.get(c, ""), a.get(f"구_{c}", ""))]   # ★2026-10-14 순서 무시
+        # ★2026-11-20 7차 멱등 재실행: 기록이 중간에 끊겨도(분당 쓰기 한도 429 등) 같은 파일로 다시 돌리면
+        #   이어서 완성되도록, 칸별로 '대장 현재값'을 신·구 양쪽과 대조한다.
+        #     현재값=신값 → 이미 기록된 칸(안 씀) · 현재값=구값 → 아직 안 쓴 칸(기록)
+        #     둘 다 아님 → 대조 이후 사람이 고친 값(진짜 표류) — 행 건너뜀, --force 로만 덮어씀
+        cells = [(c, str(cur.get(c, "")), str(a.get(f"신_{c}", ""))) for c in C.ANALYSIS_COLS
+                 if not C.same_value_col(c, cur.get(c, ""), a.get(f"신_{c}", ""))]   # 현재값≠신값 인 칸만 (순서만 다른 칸 제외 ★2026-10-14)
+        if not cells:
+            skipped.append((mid, a["법령명"], "반영할 칸 없음(현재값=신값 — 이미 반영됐거나 변경 없음)")); continue
+        drift = [c for (c, o, _n) in cells if not C.same_value_col(c, o, a.get(f"구_{c}", ""))]
         if drift and not force:
             skipped.append((mid, a["법령명"], f"대조 시점 이후 시트 값 변경 감지({', '.join(drift[:3])}{'…' if len(drift) > 3 else ''}) — 재확인 후 --force"))
             continue
-        cells = [(c, str(cur.get(c, "")), str(a.get(f"신_{c}", ""))) for c in C.ANALYSIS_COLS
-                 if not C.same_value_col(c, cur.get(c, ""), a.get(f"신_{c}", ""))]   # ★2026-10-14 순서만 바뀐 칸은 쓰지 않음(옛 순서 유지)
-        if not cells:
-            skipped.append((mid, a["법령명"], "바뀌는 칸 없음(이미 동일)")); continue
         plans.append({"MST_ID": mid, "법령명": a["법령명"], "_row": cur["_row"], "cells": cells})
     return plans, skipped
 
@@ -109,9 +112,27 @@ def do_commit(ws, header: list[str], plans: list[dict], backup: bool) -> tuple[s
     hidx = {h: i + 1 for i, h in enumerate(header)}
     # 바뀌는 칸만 개별 A1 범위로 기록 (RAW: 시트가 날짜·수식으로 해석하지 않게). 4열 고정 키는 cells 에 들어올 수 없음.
     reqs = [{"range": f"{col_letter(hidx[c])}{p['_row']}", "values": [[n]]} for p in plans for (c, _o, n) in p["cells"]]
-    # 100개 단위 배치 (구글 API 요청 크기 제한 대비)
-    for i in range(0, len(reqs), 100):
-        ws.batch_update(reqs[i:i + 100], value_input_option="RAW")
+    # ★2026-11-20 7차: 분당 쓰기 한도(사용자당 60회/분) 대응 — 호출 간 1.1초 + 429 면 65초 쉬고 같은 묶음 재시도.
+    #   (전수 2,011행 반영 때 수백 회 연속 호출로 429 발생, 중간에 끊긴 사건의 재발 방지 — 끊겨도 재실행이 이어씀)
+    import time as _t
+    total = len(reqs)
+    for i in range(0, total, 100):
+        chunk = reqs[i:i + 100]
+        for attempt in range(6):
+            try:
+                ws.batch_update(chunk, value_input_option="RAW")
+                break
+            except Exception as e:                       # gspread APIError 포함 — 메시지의 429 로 식별
+                if "429" in str(e) and attempt < 5:
+                    print(f"  ⏳ 구글 시트 분당 쓰기 한도(429) — 65초 쉬었다 이어서 ({i:,}/{total:,}칸 지점)")
+                    _t.sleep(65)
+                else:
+                    raise
+        done = min(i + 100, total)
+        if done % 2000 < 100 or done == total:
+            print(f"  · 기록 진행 {done:,}/{total:,}칸")
+        if done < total:
+            _t.sleep(1.1)                                # 약 54회/분 — 한도(60회/분) 밑으로 예방
     # 검산: 다시 읽어 의도값과 비교
     values = ws.get_all_values()
     mism = []
