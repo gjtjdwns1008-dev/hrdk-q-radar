@@ -67,6 +67,14 @@ jobs:
           pip install --quiet google-auth
           python -m migrate_tool.pref_export.run_export_github --out dist/pref_export.json \
             || echo "::warning::pref_export 스텝 실패(rc=$?) — 게시 생략, 네비게이터 배포는 계속"
+      - name: Q-Page 연계 — 종목별 최근 한 달 채용공고 수 (worknet_jobs · ★2026-12-15)
+        # 일요일 저녁 배포 때만 고용24에 새로 조회(약 541번, 12~13분). 그 밖에는 게시본을 그대로 다시 싣는다(조회 0번).
+        # 실패해도 네비게이터 배포는 계속된다. ※ 이 스텝을 통째로 지우면 이 기능만 꺼진다(되돌리기 스위치).
+        env:
+          WORKNET_API_KEY: ${{ secrets.WORKNET_API_KEY }}
+        run: |
+          python migrate_tool/worknet_jobs/collect.py --out dist/worknet_jobs.json \
+            || echo "::warning::worknet_jobs 스텝 실패(rc=$?) — 게시 생략, 네비게이터 배포는 계속"
       - name: 결과물(dist) 업로드
         uses: actions/upload-pages-artifact@v3
         with:
