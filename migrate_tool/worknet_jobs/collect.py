@@ -13,6 +13,13 @@
     · 그 밖의 배포 때는 지금 게시돼 있는 파일을 그대로 다시 싣습니다(조회 0번).
     · 게시된 파일이 없거나 8일 넘게 묵었으면 요일과 상관없이 새로 조회합니다(첫 실행·빠진 주 보충).
 
+어떤 종목을 조회하나요?  (★2026-12-15 2차: 매년 손댈 파일이 없도록 바꿈)
+  · 종목 이름  = 분석이 쓰는 연도별 종목 목록(core/hrdk_law_core/data/qnet_certs_{연도}.csv)에서 그해 것을 그대로 가져옵니다.
+  · 고용24 코드 = data/work24_certlic.csv(고용24 자격면허 코드표)에서 이름이 같은 것을 찾습니다.
+                  새 이름이 고용24 코드표에 아직 없으면 data/name_alias.csv 에 적힌 옛 이름으로 찾습니다.
+  · Q-net 종목코드 = 우대법령 자료와 같은 migrate_tool/pref_export/data/qnet_codes.csv 에서 그해 이름으로 찾습니다.
+  · 못 맞춘 종목은 빼고, 실행 Summary 에 이름을 적어 알려 줍니다.
+
 조회 조건 (고용24 OpenAPI 채용정보 목록)
   certLic = 자격면허 코드(여러 개면 '|'로 묶음)  ·  regDate = M-1(최근 한 달 등록)
   고용형태는 넣지 않습니다(API 기본값 = 상용직). 낱말(keyword) 검색은 쓰지 않습니다.
@@ -42,7 +49,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-CODES_FILE = HERE / "data" / "certlic_codes.csv"          # 열: 직무분야, 종목명, 자격면허코드, 종목코드
+WORK24_FILE = HERE / "data" / "work24_certlic.csv"        # 고용24 자격면허 코드표(국가기술자격 부분). 열: 자격면허코드, 자격명
+ALIAS_FILE = HERE / "data" / "name_alias.csv"             # 고용24 코드표에 아직 없는 새 이름 → 고용24에 있는 이름. 열: 종목명, 고용24_자격명
+CERTS_DIR = ROOT / "core" / "hrdk_law_core" / "data"      # 연도별 종목 목록 qnet_certs_{연도}.csv (분석과 같은 파일)
+QNET_CODES_FILE = ROOT / "migrate_tool" / "pref_export" / "data" / "qnet_codes.csv"   # Q-net 종목코드(우대법령 자료와 같은 파일)
 ENV_FILE = ROOT / "local_run" / "local.env"
 API_URL = "https://www.work24.go.kr/cm/openApi/call/wk/callOpenApiSvcInfo210L01.do"
 LIVE_URL = "https://gjtjdwns1008-dev.github.io/hrdk-q-radar/worknet_jobs.json"
@@ -68,11 +78,87 @@ def now_kst() -> datetime:
 
 
 # ── 읽기 ─────────────────────────────────────────────────────────────
-def load_codes(path: Path = CODES_FILE) -> list:
+def _norm(name: str) -> str:
+    """이름 맞춤용: 공백·가운뎃점 제거."""
+    return (name or "").strip().replace(" ", "").replace("·", "").replace("ㆍ", "").replace("∙", "")
+
+
+def _read_csv(path: Path) -> list:
     with open(path, encoding="utf-8-sig", newline="") as f:
-        rows = [r for r in csv.DictReader(f)
-                if (r.get("자격면허코드") or "").strip() and (r.get("종목코드") or "").strip()]
-    return rows
+        return list(csv.DictReader(f))
+
+
+def certs_file_for(year: int):
+    """그 연도 종목 목록 파일. 없으면 그보다 앞선 가장 최근 연도 파일."""
+    found = {}
+    for p in CERTS_DIR.glob("qnet_certs_*.csv"):
+        y = p.stem.rsplit("_", 1)[-1]
+        if y.isdigit():
+            found[int(y)] = p
+    usable = [y for y in found if y <= year] or list(found)
+    if not usable:
+        raise FileNotFoundError(f"종목 목록 파일이 없음: {CERTS_DIR}/qnet_certs_연도.csv")
+    y = max(usable)
+    return y, found[y]
+
+
+def load_codes(year: int | None = None) -> tuple:
+    """그 연도 종목 목록에 고용24 자격면허 코드와 Q-net 종목코드를 이름으로 맞춰 붙인다.
+
+    반환: (조회할 행 목록, 맞춤 보고 사전)
+      행 = {"종목명", "자격면허코드"('|'로 묶음), "종목코드"('|'로 묶음)}
+    매년 손댈 파일이 없도록, 종목 이름은 분석이 쓰는 연도별 종목 목록에서 그대로 가져온다.
+    """
+    year = year or now_kst().year
+    used_year, cert_path = certs_file_for(year)
+    names = [r["종목명"].strip() for r in _read_csv(cert_path) if (r.get("종목명") or "").strip()]
+
+    lic_by_name: dict = {}
+    for r in _read_csv(WORK24_FILE):
+        code, nm = (r.get("자격면허코드") or "").strip(), _norm(r.get("자격명"))
+        if code and nm and code not in lic_by_name.setdefault(nm, []):
+            lic_by_name[nm].append(code)
+    alias = {}
+    if ALIAS_FILE.exists():
+        alias = {_norm(r.get("종목명")): _norm(r.get("고용24_자격명")) for r in _read_csv(ALIAS_FILE)}
+
+    by_year: dict = {}                                        # {연도: {이름: [종목코드…]}}
+    for r in _read_csv(QNET_CODES_FILE):
+        code, nm, y = (r.get("종목코드") or "").strip(), _norm(r.get("종목명")), (r.get("연도") or "").strip()
+        if not (code and nm and y.isdigit()):
+            continue
+        if code.isdigit() and len(code) < 4:
+            code = code.zfill(4)                              # 엑셀이 지운 앞자리 0 복원
+        by_year.setdefault(int(y), {}).setdefault(nm, []).append(code)
+
+    years = sorted((y for y in by_year if y <= used_year), reverse=True)
+    codes_in_top = {c for cs in by_year[years[0]].values() for c in cs} if years else set()
+
+    def qnet_codes(nm: str) -> list:
+        """그 연도에 그 이름을 가진 코드 + (그 연도 줄이 아예 없는 코드 중) 앞선 연도에 그 이름이던 코드."""
+        got = set(by_year[years[0]].get(nm, [])) if years else set()
+        for y in years[1:]:
+            got |= {c for c in by_year[y].get(nm, []) if c not in codes_in_top}
+        return sorted(got, key=lambda c: (not c[0].isdigit(), c))
+
+    rows, no_lic, no_code, via_alias = [], [], [], []
+    for name in names:
+        nm = _norm(name)
+        lic = lic_by_name.get(nm)
+        if not lic and alias.get(nm) in lic_by_name:
+            lic = lic_by_name[alias[nm]]
+            via_alias.append(name)
+        codes = qnet_codes(nm)
+        if not lic:
+            no_lic.append(name)
+            continue
+        if not codes:
+            no_code.append(name)
+            continue
+        rows.append({"종목명": name, "자격면허코드": "|".join(lic), "종목코드": "|".join(codes)})
+    report = {"year": year, "certs_year": used_year, "names": len(names), "rows": len(rows),
+              "no_lic": no_lic, "no_code": no_code, "via_alias": via_alias}
+    return rows, report
 
 
 def load_local_key() -> str:
@@ -243,8 +329,16 @@ def _summary(md: str) -> None:
             f.write(md + "\n")
 
 
-def _stats_md(status: str, why: str, st) -> str:
+def _stats_md(status: str, why: str, st, rp=None) -> str:
     lines = ["### 종목별 최근 한 달 채용공고 (worknet_jobs.json)", f"- 결과: {status}", f"- 판단: {why}"]
+    if rp:
+        lines.append(f"- 종목 목록: {rp['certs_year']}년 파일 {rp['names']}종목 → 조회 대상 {rp['rows']}종목")
+        if rp["via_alias"]:
+            lines.append("- 옛 이름 코드로 조회(고용24 코드표에 새 이름 없음): " + ", ".join(rp["via_alias"]))
+        if rp["no_lic"]:
+            lines.append("- ⚠️ 고용24 코드표에서 못 찾아 뺀 종목(name_alias.csv에 줄 추가 필요): " + ", ".join(rp["no_lic"]))
+        if rp["no_code"]:
+            lines.append("- ⚠️ Q-net 종목코드를 못 찾아 뺀 종목(qnet_codes.csv 확인 필요): " + ", ".join(rp["no_code"]))
     if st:
         lines.append(f"- 조회 {st['rows']}종목 / 정상 {st['ok']} (그중 0건 {st['zero']}) / 실패 {st['fail']} "
                      f"/ 다시 물어 성공 {st['retried_ok']} / {st['minutes']}분 / 공고 합계 {st['total']:,}건")
@@ -261,7 +355,7 @@ def run_actions(out_path: str) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     now = now_kst()
     live = fetch_live()
-    st = None
+    st = rp = None
     try:
         go, why = should_collect(live, now)
         new_text = None
@@ -270,7 +364,8 @@ def run_actions(out_path: str) -> int:
             if not key:
                 why += " → 인증키(WORKNET_API_KEY)가 주입되지 않아 조회 못 함"
             else:
-                items, st = collect(key, load_codes())
+                rows, rp = load_codes(now.year)
+                items, st = collect(key, rows)
                 if st["ok"] >= st["rows"] * MIN_OK_RATIO and items:
                     cand = build_text(items, now)
                     if not validate_text(cand):
@@ -290,7 +385,7 @@ def run_actions(out_path: str) -> int:
             status += " — 직전 게시본 유지"
     if status[0] in "🟡🔴":
         print(f"::warning::worknet_jobs — {status}")
-    _summary(_stats_md(status, why, st))
+    _summary(_stats_md(status, why, st, rp))
     return 0
 
 
@@ -300,14 +395,14 @@ def run_local() -> None:
     if not key:
         print(f"⛔ 인증키를 찾지 못했습니다. {ENV_FILE} 에 WORKNET_API_KEY=인증키 한 줄이 있는지 확인해 주세요.")
         return
-    rows = load_codes()
-    print(f"코드표 {len(rows)}종목 · 1초 간격 · 약 12~13분 걸립니다. (게시와 무관, 이 폴더 work/ 에만 저장)")
+    rows, rp = load_codes()
+    print(f"{rp['certs_year']}년 종목 목록 {rp['names']}종목 중 조회 대상 {len(rows)}종목 · 1초 간격 · 약 12~13분 걸립니다. (게시와 무관, 이 폴더 work/ 에만 저장)")
     items, st = collect(key, rows)
     work = HERE / "work"
     work.mkdir(exist_ok=True)
     p = work / f"worknet_jobs_{now_kst():%Y%m%d_%H%M}.json"
     p.write_text(build_text(items, now_kst()), encoding="utf-8")
-    print(_stats_md("PC 확인용 저장", str(p), st))
+    print(_stats_md("PC 확인용 저장", str(p), st, rp))
 
 
 if __name__ == "__main__":
