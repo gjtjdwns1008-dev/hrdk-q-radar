@@ -1,0 +1,51 @@
+# .github/workflows/keepalive.yml
+# ───────────────────────────────────────────────────────────────
+# 심장박동: 매월 1회, 날짜 파일(.github/.keepalive)을 커밋해
+# 저장소 활동 기록을 남긴다.
+#
+# 왜 필요한가:
+#   깃허브는 저장소에 60일간 커밋이 없으면 예약(cron) 워크플로를
+#   자동으로 꺼버린다. 매일 분석·네비게이터 배포·주간 백업은 모두
+#   저장소에 커밋을 남기지 않으므로, 사람이 60일간 파일을 올리지
+#   않으면 예약 실행이 꺼진다. 그래서 이 지시서가 한 달에 한 번
+#   커밋을 만들어 활동을 유지한다. (Q-Page 저장소와 같은 방식)
+#
+# 동작:
+#   · 매월 2일 03:23(한국시간) 자동 실행 — 날짜 파일 갱신 커밋 1건
+#   · .keepalive 는 네비게이터 배포의 감시 목록(navigator 폴더와 그 지시서)에
+#     없어 배포를 일으키지 않음. 매일 분석·백업·대장 시트와도 무관
+#   · Actions 탭에서 수동 실행(Run workflow)으로 즉시 시험 가능
+#
+# 만약 이 워크플로가 "60일 비활성으로 비활성화됨" 배너와 함께 꺼져 있으면
+# (장기간 저장소를 아예 안 건드린 경우) Actions 탭에서 Enable 버튼 한 번.
+# ───────────────────────────────────────────────────────────────
+name: Keepalive (월 1회 심장박동)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 18 1 * *'   # 매월 1일 18:23 UTC = 매월 2일 03:23 KST
+
+permissions:
+  contents: write
+
+jobs:
+  heartbeat:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 코드 체크아웃
+        uses: actions/checkout@v4
+
+      - name: 날짜 파일 갱신 커밋
+        run: |
+          mkdir -p .github
+          date -u +"last heartbeat: %Y-%m-%d %H:%M UTC" > .github/.keepalive
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/.keepalive
+          if git diff --cached --quiet; then
+            echo "변경 없음 - 커밋 생략"
+          else
+            git commit -m "chore: keepalive heartbeat"
+            git push
+          fi
